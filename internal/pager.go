@@ -156,9 +156,10 @@ type Pager struct {
 	// actual hits)
 	WithSearchHitLineBackground bool
 
-	// Length of the longest line displayed. This is used for limiting scrolling
-	// to the right.
-	longestLineLength int
+	// Scrolling right stops here, where the end of the longest displayed line
+	// reaches the right edge of the screen. Never less than the current
+	// leftColumnZeroBased.
+	maxLeftColumnZeroBased int
 
 	// Bookmarks that you can come back to. Shared between all readers, so
 	// jumping to a mark can take you to another reader.
@@ -485,10 +486,9 @@ func (p *Pager) moveRight(delta int) {
 		p.leftColumnZeroBased = result
 	}
 
-	// If we try to move past the characters when moving right, stop scrolling to
-	// avoid moving infinitely into the void.
-	if p.leftColumnZeroBased > p.longestLineLength {
-		p.leftColumnZeroBased = p.longestLineLength
+	// Stop when the end of the longest line reaches the right edge
+	if p.leftColumnZeroBased > p.maxLeftColumnZeroBased {
+		p.leftColumnZeroBased = p.maxLeftColumnZeroBased
 	}
 }
 
@@ -536,16 +536,64 @@ func (p *Pager) ReloadCurrentReader() {
 	default:
 	}
 
-	if position == nil {
-		// Already on our way somewhere, or nothing to get back to
+	if p.isShowingHelp {
+		if position != nil && p.preHelpState.targetLine == nil {
+			// Prep for going to the right place once we leave the help screen
+			p.preHelpState.targetLine = position
+		}
+
+		// Help covers the file, so there's nothing to wait for
 		return
 	}
 
-	if !p.isShowingHelp {
+	if position != nil {
+		// Right away, this is what tells the clone how far to read
 		p.setTargetLine(position)
-	} else if p.preHelpState.targetLine == nil {
-		// Prep for going to the right place once we leave the help screen
-		p.preHelpState.targetLine = position
+	}
+
+	// The main loop draws the screen when we return. Drawing before the clone
+	// has any lines would flash an empty screen, so let it fill the screen
+	// first.
+	waitForLines(clone, p.linesNeededAt(p.TargetLine))
+}
+
+// How many lines the reloaded file needs before it can show the screen at
+// heading
+func (p *Pager) linesNeededAt(heading *linemetadata.Index) int {
+	height := int(p.visibleHeight())
+
+	if heading == nil {
+		// Top of the file
+		return height
+	}
+
+	if *heading == linemetadata.IndexMax() {
+		// Following shows the last lines read so far, any screenful will do
+		return height
+	}
+
+	return heading.Index() + height
+}
+
+// How long a reload waits for the reloaded file to fill the screen before
+// showing it anyway. Pressing 'r' starts feeling sluggish somewhere above this.
+//
+// A 64MB file gets there in about 20ms, 40ms with the race detector. The time
+// grows with the file size since we count all lines before reading any, so
+// this covers files up to a few hundred megabytes. Larger ones show an empty
+// screen for a moment.
+const reloadWaitLimit = 100 * time.Millisecond
+
+// Wait until the reader has at least this many lines or is done reading, but
+// no longer than reloadWaitLimit.
+func waitForLines(r reader.Reader, needed int) {
+	deadline := time.Now().Add(reloadWaitLimit)
+	for !r.ReadingDone() && r.GetLineCount() < needed {
+		if time.Now().After(deadline) {
+			log.Debugf("Gave up waiting for %d lines after %s, got %d", needed, reloadWaitLimit, r.GetLineCount())
+			return
+		}
+		time.Sleep(3 * time.Millisecond)
 	}
 }
 
